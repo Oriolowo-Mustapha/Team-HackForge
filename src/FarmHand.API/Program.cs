@@ -23,6 +23,7 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.IdentityModel.Tokens;
 using Microsoft.OpenApi.Models;
+using Npgsql;
 using Swashbuckle.AspNetCore.SwaggerUI;
 using System.Net;
 using System.Security.Claims;
@@ -264,14 +265,11 @@ var migrateOnStartup = app.Environment.IsDevelopment()
 
 if (migrateOnStartup)
 {
-    using var scope = app.Services.CreateScope();
-    var dbContext = scope.ServiceProvider.GetRequiredService<FarmHandDbContext>();
-
-    await AdoptBaselineMigrationAsync(dbContext);
-    await dbContext.Database.MigrateAsync();
+    await ApplyStartupMigrationsAsync(app.Services, app.Logger);
 
     if (demoEnabled)
     {
+        await using var scope = app.Services.CreateAsyncScope();
         var seeder = scope.ServiceProvider.GetRequiredService<IDemoDataSeeder>();
         await seeder.SeedAsync();
     }
@@ -464,6 +462,49 @@ app.MapGet("/health/ready", async (FarmHandDbContext db, CancellationToken ct) =
     .DisableRateLimiting();
 
 app.Run();
+
+static async Task ApplyStartupMigrationsAsync(IServiceProvider services, ILogger logger)
+{
+    const int maxAttempts = 4;
+    for (var attempt = 1; ; attempt++)
+    {
+        try
+        {
+            // Use a fresh context and connection after a failed attempt.
+            await using var scope = services.CreateAsyncScope();
+            var dbContext = scope.ServiceProvider.GetRequiredService<FarmHandDbContext>();
+            await AdoptBaselineMigrationAsync(dbContext);
+            await dbContext.Database.MigrateAsync();
+            return;
+        }
+        catch (Exception ex) when (attempt < maxAttempts && IsTransientDatabaseFailure(ex))
+        {
+            var delaySeconds = 1 << (attempt - 1);
+            logger.LogWarning(ex,
+                "Database migration attempt {Attempt}/{MaxAttempts} failed transiently; retrying in {DelaySeconds}s.",
+                attempt, maxAttempts, delaySeconds);
+            await Task.Delay(TimeSpan.FromSeconds(delaySeconds));
+        }
+    }
+}
+
+static bool IsTransientDatabaseFailure(Exception exception)
+{
+    // EF Core can wrap a transient provider failure in InvalidOperationException.
+    for (Exception? current = exception; current is not null; current = current.InnerException)
+    {
+        if (current is OperationCanceledException)
+            return false;
+
+        if (current is NpgsqlException npgsql)
+            return npgsql.IsTransient;
+
+        if (current is TimeoutException)
+            return true;
+    }
+
+    return false;
+}
 
 // The first migration in this repository is a re-baseline of an earlier schema. When a database that
 // already has the tables (but no migration history) is pointed at this build, record the baseline as
